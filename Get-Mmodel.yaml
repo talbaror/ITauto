@@ -1,0 +1,14 @@
+---
+- name: Get Windows motherboard model
+  hosts: windows
+  gather_facts: no
+
+  tasks:
+    - name: Get baseboard (motherboard) info
+      win_shell: |
+        Get-CimInstance Win32_BaseBoard | Select-Object Manufacturer, Product, SerialNumber
+      register: motherboard_info
+
+    - name: Show motherboard info
+      debug:
+        var: motherboard_info.stdout_lines
