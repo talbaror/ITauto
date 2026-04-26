@@ -1,0 +1,148 @@
+---
+# ============================================================
+# get_windows_missing_updates.yml
+# Scans Windows hosts for missing updates and saves a report.
+# Does NOT install anything — read-only scan.
+# ============================================================
+
+- name: Get missing Windows updates
+  hosts: windows
+  gather_facts: false
+  serial: "{{ batch_size | default(5) }}"   # process N hosts at a time
+
+  vars_files:
+    - vars/update_scan_vars.yml
+
+  tasks:
+
+    # ── 1. Verify connectivity ─────────────────────────────
+    - name: Test WinRM connectivity
+      ansible.windows.win_ping:
+      register: ping_result
+
+    - name: Fail fast if host is unreachable
+      ansible.builtin.fail:
+        msg: "Cannot reach {{ inventory_hostname }} via WinRM"
+      when: ping_result is failed
+
+    # ── 2. Collect basic host info ─────────────────────────
+    - name: Gather Windows facts
+      ansible.windows.win_facts:
+        filter:
+          - ansible_os_name
+          - ansible_os_version
+          - ansible_hostname
+          - ansible_architecture
+
+    # ── 3. Search for missing updates ─────────────────────
+    - name: Search for missing updates (no install)
+      ansible.windows.win_updates:
+        state: searched
+        category_names: "{{ update_categories }}"
+        reject_list: "{{ update_reject_list | default([]) }}"
+      register: update_result
+
+    # ── 4. Debug summary to console ───────────────────────
+    - name: Print update summary
+      ansible.builtin.debug:
+        msg: >
+          {{ inventory_hostname }} — found
+          {{ update_result.found_update_count }} missing update(s).
+      when: update_result.found_update_count | int > 0
+
+    - name: Print all-clear message
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} — fully up to date."
+      when: update_result.found_update_count | int == 0
+
+    # ── 5. Build structured report per host ───────────────
+    - name: Set per-host report fact
+      ansible.builtin.set_fact:
+        host_update_report:
+          hostname: "{{ ansible_hostname | default(inventory_hostname) }}"
+          inventory_name: "{{ inventory_hostname }}"
+          os_name: "{{ ansible_os_name | default('unknown') }}"
+          os_version: "{{ ansible_os_version | default('unknown') }}"
+          scan_time: "{{ ansible_date_time.iso8601 | default('unknown') }}"
+          missing_count: "{{ update_result.found_update_count }}"
+          reboot_required: "{{ update_result.reboot_required }}"
+          updates: >-
+            {{
+              update_result.updates.values() | list
+              if update_result.updates is defined
+              else []
+            }}
+
+    # ── 6. Save per-host JSON report ──────────────────────
+    - name: Ensure local report directory exists
+      ansible.builtin.file:
+        path: "{{ report_output_dir }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      run_once: false
+
+    - name: Write per-host JSON report
+      ansible.builtin.copy:
+        content: "{{ host_update_report | to_nice_json }}"
+        dest: "{{ report_output_dir }}/{{ inventory_hostname }}_updates.json"
+        mode: "0644"
+      delegate_to: localhost
+
+    # ── 7. Flag critical / security updates ───────────────
+    - name: Warn about critical updates
+      ansible.builtin.debug:
+        msg: >
+          [WARNING] {{ inventory_hostname }} has CRITICAL/SECURITY updates pending:
+          {{ update_result.updates.values()
+             | selectattr('categories', 'search', 'Security|Critical')
+             | map(attribute='title') | list }}
+      when:
+        - update_result.found_update_count | int > 0
+        - update_result.updates.values()
+          | selectattr('categories', 'search', 'Security|Critical')
+          | list | length > 0
+
+# ── Post-play: merge all host reports into one CSV ──────────
+- name: Build consolidated update report
+  hosts: localhost
+  gather_facts: true
+
+  vars_files:
+    - vars/update_scan_vars.yml
+
+  tasks:
+
+    - name: Find all per-host JSON reports
+      ansible.builtin.find:
+        paths: "{{ report_output_dir }}"
+        patterns: "*_updates.json"
+      register: found_reports
+
+    - name: Load all host reports
+      ansible.builtin.set_fact:
+        all_reports: >-
+          {{
+            found_reports.files
+            | map(attribute='path')
+            | map('ansible.builtin.file')
+            | map('from_json')
+            | list
+          }}
+
+    - name: Write consolidated JSON summary
+      ansible.builtin.copy:
+        content: "{{ all_reports | to_nice_json }}"
+        dest: "{{ report_output_dir }}/SUMMARY_all_hosts.json"
+        mode: "0644"
+
+    - name: Print final summary table
+      ansible.builtin.debug:
+        msg: |
+          ╔══════════════════════════════════════════════════════╗
+          ║            Windows Update Scan — Summary             ║
+          ╠══════════════════════════════════════════════════════╣
+          {% for r in all_reports %}
+          ║  {{ r.inventory_name | ljust(28) }} │ {{ r.missing_count | string | rjust(3) }} update(s)  ║
+          {% endfor %}
+          ╚══════════════════════════════════════════════════════╝
